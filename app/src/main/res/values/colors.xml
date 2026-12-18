@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#2563EB</color>
+    <color name="brand_dark">#1D4ED8</color>
+    <color name="brand_deep">#1E40AF</color>
+    <color name="brand_light">#3B82F6</color>
+    <color name="brand_soft">#DBEAFE</color>
+    <color name="brand_pale">#EFF6FF</color>
+    <color name="accent">#F59E0B</color>
+    <color name="bg">#F4F7FC</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_alt">#F8FAFC</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_tertiary">#94A3B8</color>
+    <color name="outline">#DCE3EE</color>
+    <color name="outline_soft">#E2E8F0</color>
+    <color name="status_bg">#EFF6FF</color>
+    <color name="status_border">#BFDBFE</color>
+    <color name="success">#10B981</color>
+    <color name="danger">#B91C1C</color>
+    <color name="danger_bg">#FEF2F2</color>
+    <color name="danger_border">#FECACA</color>
+    <color name="button_disabled">#E2E8F0</color>
+    <color name="user_bubble">#2563EB</color>
+    <color name="assistant_bubble">#FFFFFF</color>
+    <color name="empty_bg">#EFF6FF</color>
+    <color name="popup_bg">#FFFFFF</color>
+</resources>
