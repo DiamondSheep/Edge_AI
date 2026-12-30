@@ -60,8 +60,15 @@ flowchart LR
 - 模型列表、仓库 ID、量化规格、期望文件名、本地缓存键与目录位于 ModelCatalog.kt。
 - 模型下载源固定为 ModelScope；D 盘脚本仍支持 ModelScope / HuggingFace 两种来源。
 
+## 离线语音输入
+
+- VoiceInputEngine.kt 负责 AudioRecord 16 kHz 单声道 PCM16 采集、Silero VAD 语音段提取和 SenseVoiceSmall int8 识别；模型文件位于应用外部目录 models/voice-input。
+- 语音模型按语音模式加载和释放，加载前执行可用内存预检；native 识别器与 VAD 的创建、识别和释放都在 Dispatchers.IO 上执行。
+- 松开录音后若识别到有效文字，直接调用 sendPromptInternal(promptOverride) 作为用户消息发送并生成回答；语音模式保持不变，识别结果为空时不发送。
+- 语音模式隐藏输入框与发送按钮但保留“＋”图片按钮；生成回答期间允许切回文字模式使用“停止”。
+
 ## 安全与稳定性
 
-- 请求运行时只申请 INTERNET 与 WAKE_LOCK，没有外部存储和相机权限。
+- AndroidManifest 声明网络、定位、麦克风与 WAKE_LOCK 权限，没有外部存储和相机权限；定位仅用于补充本地天气/地点上下文，语音音频只在内存中处理，不写入文件或上传。
 - 本地模型从应用自己的外部文件目录读取，不依赖广泛存储权限。
 - 生成中的流式文本只保存在内存；应用退出后清空。

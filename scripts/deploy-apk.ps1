@@ -19,7 +19,7 @@ $common = @()
 if ($Serial) { $common = @('-s', $Serial) }
 
 Write-Host "Installing $Apk ..."
-& $adbScript @common install -r -t $Apk
+& $adbScript @common install --no-incremental -r -t $Apk
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host 'Launching com.modelforphone.qwen35/.MainActivity ...'

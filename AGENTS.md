@@ -10,6 +10,7 @@
 - 主界面：com.modelforphone.qwen35.MainActivity（模型控制台：模型下拉框、其右侧合并的下载/加载/卸载操作按钮、状态反馈）
 - 信息页：com.modelforphone.qwen35.InfoActivity（由主页右上角版本徽标打开，exported=false）
 - 推理 SDK：com.qualcomm.qti:geniex-android:0.13.0
+- 离线语音输入：sherpa-onnx v2.0.4 + SenseVoiceSmall int8 + Silero VAD；运行时位于 app/src/main/jniLibs/arm64-v8a 与 app/src/main/java/com/k2fsa/sherpa/onnx，模型位于 D:\Code\_model_path\voice-input
 - 本地 AAR：app/libs/geniex-android-0.13.0.aar（95,441,574 字节，SHA-1 b645dc0fb71885a8dec5aa64f8740d1744989022）
 - 模型系列：unsloth/Qwen3.5-0.8B-GGUF、unsloth/Qwen3.5-2B-GGUF、unsloth/Qwen3.5-4B-GGUF
 - 量化规格：每个模型系列均提供 Q4_0、Q4_K_M、Q8_0 三种 GGUF 量化版本
@@ -130,10 +131,10 @@ cd D:\Code\ModelForPhone
 
 1. aapt2 compile app\src\main\res
 2. 为 AndroidManifest.xml 注入 package="com.modelforphone.qwen35" 后，用 aapt2 link 生成 resources.apk 与 R.java
-3. 用 Android Studio 自带 kotlinc 编译 MainActivity.kt、ModelCatalog.kt、CaptureFileProvider.kt、InfoActivity.kt（classpath 含 android.jar、AAR 内 classes.jar、kotlinx-coroutines-core/android）
+3. 用 Android Studio 自带 kotlinc 编译 app\src\main\java 下全部 Kotlin 源文件（含 VoiceInputEngine.kt 和 com.k2fsa.sherpa.onnx，classpath 含 android.jar、AAR 内 classes.jar、kotlinx-coroutines-core/android）
 4. javac 编译 R.java → jar 合并应用类与 R 类
 5. debug 用 d8 生成 classes.dex；release 用 R8 结合 app\proguard-rules.pro 执行压缩、优化与混淆
-6. 以 resources.apk 为基础加入 classes*.dex 与 AAR 的 jni\arm64-v8a\*.so；debug 使用 --debug-mode，release 不使用
+6. 以 resources.apk 为基础加入 classes*.dex、AAR 的 jni\arm64-v8a\*.so 和 app\src\main\jniLibs\arm64-v8a\*.so；debug 使用 --debug-mode，release 不使用
 7. zipalign -p 4，再用 apksigner 与 keystore\qwen35-debug.keystore 签名；debug 输出 dist\edge_ai-debug.apk，release 输出 dist\edge_ai-release.apk
 
 临时构建区 _manual 已加入 .gitignore，不属于项目源码；长期构建优先使用 Gradle 或 Android Studio，必要时可按上述步骤重新手动打包。
@@ -243,6 +244,10 @@ cd D:\Code\ModelForPhone
 - 合并操作按钮只保留一套 View：btn_model_action / tv_model_action / pb_model_action。未缓存时显示“下载模型”，点击后显示“下载中”（有进度时附带百分比）并显示按钮底部进度条；完成后变“加载模型”，点击后显示“加载中”并复用同一条进度条，加载成功后变“卸载模型”，释放 native 句柄期间显示“卸载中”。不要再增加独立“本地导入”或第二个下载按钮。
 - transferProgressPercent 保存当前传输百分比，pb_model_action 在下载/检测/加载状态间复用；本地已推送 GGUF 时，同一按钮通过 HubSource.LOCALFS 走准备流程。
 - 键盘弹出时通过 WindowInsets.Type.ime() 把输入栏顶到键盘上方，同时隐藏顶部标题条和 panel_controls，只保留聊天区与输入栏；键盘收起后恢复显示。
+- 输入栏左侧语音/文字切换按钮在文字模式显示麦克风、语音模式显示键盘；语音模式下保留“＋”图片按钮，输入框和发送按钮隐藏，显示“按住 说话”。
+- 语音输入需要 RECORD_AUDIO 权限和当前对话模型已加载；按住期间用 AudioRecord 采集 16 kHz 单声道 PCM16，Silero VAD 提取语音段，SenseVoiceSmall int8 在端侧识别。松开后直接作为用户消息发送并生成回答，语音模式保持不变；识别为空或模型未加载时不发送。
+- 语音模型固定放在应用外部目录 models/voice-input，文件名必须为 model.int8.onnx、tokens.txt、silero_vad.onnx。先用 scripts\download-voice-model.ps1 下载到 D:\Code\_model_path\voice-input，再用 scripts\push-voice-model.ps1 推送；缺少模型时 App 显示提示而不崩溃。
+- VoiceInputEngine 的 native 引擎按语音模式生命周期加载和释放，加载前检查可用内存；语音引擎加载或识别期间禁止切换输入模式，生成回答期间允许从语音模式切回文字模式以使用“停止”。
 - InfoActivity 由主页右上角版本徽标进入，展示当前选中模型、软件版本、GenieX/模型参数，以及当前设备名称、型号、代号、制造商、SoC、系统构建、内核、分辨率、内存与存储。设备与平台信息必须通过 Build、系统属性和运行时 API 从当前设备读取，不要按具体型号映射市场名称或固定显示某个系统品牌。
 - InfoActivity 的“当前状态”卡片在所选量化已缓存时显示“删除当前模型”；模型使用中时按钮禁用。确认后通过 ActivityResult（REQUEST_MODEL_INFO=4103）返回主页，主页先销毁 VLM/LLM wrapper、清空会话，再对 activeModelKey、所属远程仓库键和当前规格本地键逐一调用 ModelManagerWrapper.remove，并清理当前量化对应的本地 GGUF 目录，成功后 modelDownloaded=false、合并按钮恢复“下载模型”。由于 GenieX 以仓库为单位管理远程缓存，删除会清空该模型系列在本机远程缓存中的全部量化；提示文案已明确说明。删除过程由 isDeletingModel 锁定，期间禁用切换、下载、加载和信息入口。
 
@@ -286,6 +291,7 @@ cd D:\Code\ModelForPhone
 - UI 主题、卡片、按钮、Spinner 样式位于 app\src\main\res；主页布局为 activity_main.xml，信息页为 activity_info.xml。
 - AndroidManifest.xml 必须保留三项 uses-native-library（libadsprpc.so、libcdsprpc.so、libOpenCL.so），否则 Android 12+ 上 GenieX 原生库访问可能失败。
 - GenieX 插件从 nativeLibraryDir 按固定文件名加载（libgeniex_plugin_llama_cpp.so、libgeniex_plugin_qairt.so），不要裁剪或改名 AAR 内 arm64-v8a 库。
+- 语音输入依赖 app\src\main\jniLibs\arm64-v8a\libonnxruntime.so、libsherpa-onnx-jni.so 与 com.k2fsa.sherpa.onnx Kotlin/Java API；不要移除这些文件。
 - 模型权重统一放 D:\Code\_model_path；不要把模型放到 C 盘用户目录。
 - 本项目文件编码约定：XML / Kotlin / Markdown 使用 UTF-8（无 BOM）；.ps1 使用 UTF-8（含 BOM，兼容 Windows PowerShell 5.1）。
-- release 启用 R8 时，app\proguard-rules.pro 必须保留 com.geniex.sdk.**、MainActivity、InfoActivity、CaptureFileProvider 以及 kotlin.Pair。GenieX 的 libnpu_jni.so 会在 Vlm.extractMediaPaths 中通过 JNI FindClass("kotlin/Pair") 取媒体路径；若 R8 移除 kotlin.Pair，文字和识图发送都会触发 JNI SIGABRT。
+- release 启用 R8 时，app\proguard-rules.pro 必须保留 com.geniex.sdk.**、com.k2fsa.sherpa.onnx.**、MainActivity、InfoActivity、CaptureFileProvider 以及 kotlin.Pair。GenieX 的 libnpu_jni.so 会在 Vlm.extractMediaPaths 中通过 JNI FindClass("kotlin/Pair") 取媒体路径；若 R8 移除 kotlin.Pair，文字和识图发送都会触发 JNI SIGABRT；移除 sherpa 类或 native 方法会导致语音引擎初始化失败。

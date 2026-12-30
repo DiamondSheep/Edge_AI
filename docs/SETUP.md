@@ -160,7 +160,25 @@ ModelScope 上存在同名仓库和相同文件，因此脚本默认使用国内
 
 4B 或 Q8_0 规格占用内存较多，加载前建议关闭大型游戏和其他高内存应用；如果可用内存低于加载预检阈值，应用会拒绝启动加载，避免被系统 lowmemorykiller 终止。首次加载只加载文本模型；选择图片时释放文本模型并等待 dmabuf 回收，再加载视觉投影。
 
-## 8. 日志与排障
+## 8. 离线语音输入
+
+语音输入使用 sherpa-onnx v2.0.4、SenseVoiceSmall int8 与 Silero VAD，不上传音频。模型放在 D 盘并推送到手机：
+
+~~~powershell
+.\scripts\download-voice-model.ps1
+.\scripts\push-voice-model.ps1
+~~~
+
+脚本会在 `D:\Code\_model_path\voice-input` 准备 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`，并推送到 `/sdcard/Android/data/com.modelforphone.qwen35/files/models/voice-input/`。
+
+使用流程：
+
+1. 先加载 Qwen 对话模型并授予麦克风权限。
+2. 点击输入栏左侧麦克风图标进入语音模式，按住“说话”开始录音，松开后直接发送识别文字并生成回答。
+3. 语音模式保留“＋”图片按钮；点击左侧键盘图标返回文字输入。
+4. 生成回答期间再次按住不会重复录音；可点击键盘图标回到文字模式并使用“停止”。
+
+## 9. 日志与排障
 
 ~~~powershell
 .\scripts\logcat.ps1 -Clear
@@ -174,3 +192,5 @@ ModelScope 上存在同名仓库和相同文件，因此脚本默认使用国内
 - 合并按钮没有进入本地准备：确认已安装并启动过 App，再重跑 push-model.ps1 -Model <系列> -Quant <量化>；检查手机目录内文件名是否与所选规格一致。
 - 加载失败或内存不足：先卸载模型、关闭其他重负载应用，或选择更低量化版本。当前 ModelConfig 已采用 nCtx=2048、nBatch=512、nUBatch=256；预检日志可用 adb logcat -s EdgeAI:I 查看 required/available。
 - 切换规格后没有加载：确认目标量化已下载或已导入；同一仓库中的其它量化不会被视为当前量化已就绪。
+- 语音输入提示模型未准备：运行 `scripts\push-voice-model.ps1`，确认手机目录中同时存在 model.int8.onnx、tokens.txt 和 silero_vad.onnx；重新进入语音模式会重新检查模型。
+- 语音识别为空或无法开始录音：确认麦克风权限已授予、对话模型已加载，且没有其他应用占用麦克风；录音时靠近手机清晰说话。

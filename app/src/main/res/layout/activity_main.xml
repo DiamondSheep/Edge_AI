@@ -16,42 +16,73 @@
         android:orientation="horizontal"
         android:paddingStart="12dp"
         android:paddingTop="7dp"
-        android:paddingEnd="14dp"
+        android:paddingEnd="12dp"
         android:paddingBottom="9dp">
 
-        <LinearLayout
+        <FrameLayout
+            android:layout_width="86dp"
+            android:layout_height="wrap_content">
+
+            <ImageButton
+                android:id="@+id/btn_header_menu"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_gravity="start|center_vertical"
+                android:background="@drawable/bg_version_chip"
+                android:clickable="true"
+                android:contentDescription="@string/header_menu_desc"
+                android:focusable="true"
+                android:padding="0dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_header_menu"
+                android:stateListAnimator="@null" />
+        </FrameLayout>
+
+        <TextView
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/header_title"
-                android:textColor="@android:color/white"
-                android:textSize="20sp"
-                android:textStyle="bold" />
-
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/btn_info"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:background="@drawable/bg_version_chip"
-            android:clickable="true"
-            android:contentDescription="@string/info_desc"
-            android:focusable="true"
             android:gravity="center"
             android:includeFontPadding="false"
-            android:minWidth="64dp"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:text="@string/version_badge"
+            android:maxLines="1"
+            android:text="@string/header_title"
             android:textColor="@android:color/white"
-            android:textSize="10sp"
+            android:textSize="20sp"
             android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="86dp"
+            android:layout_height="wrap_content"
+            android:gravity="end|center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btn_header_save_new"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@drawable/bg_version_chip"
+                android:clickable="true"
+                android:contentDescription="@string/header_save_new_desc"
+                android:focusable="true"
+                android:padding="0dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_header_save_new"
+                android:stateListAnimator="@null" />
+
+            <ImageButton
+                android:id="@+id/btn_info"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_version_chip"
+                android:clickable="true"
+                android:contentDescription="@string/info_desc"
+                android:focusable="true"
+                android:padding="0dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_header_info"
+                android:stateListAnimator="@null" />
+        </LinearLayout>
     </LinearLayout>
 
     <LinearLayout
@@ -314,34 +345,59 @@
         android:orientation="horizontal"
         android:padding="6dp">
 
-        <EditText
-            android:id="@+id/et_prompt"
+        <ImageButton
+            android:id="@+id/btn_input_mode"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/bg_add_button"
+            android:contentDescription="@string/switch_to_voice_input"
+            android:padding="9dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_mic"
+            android:tint="@color/add_icon_tint" />
+
+        <FrameLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:background="@android:color/transparent"
-            android:hint="@string/input_hint"
-            android:inputType="textMultiLine|textCapSentences"
-            android:maxLines="4"
-            android:minHeight="44dp"
-            android:paddingStart="12dp"
-            android:paddingTop="8dp"
-            android:paddingEnd="8dp"
-            android:paddingBottom="8dp"
-            android:textColor="@color/text_primary"
-            android:textColorHint="@color/text_tertiary"
-            android:textSize="14sp" />
+            android:layout_weight="1">
 
-        <Button
-            android:id="@+id/btn_clear"
-            style="@style/AppButton"
-            android:layout_width="48dp"
-            android:layout_height="42dp"
-            android:layout_marginStart="2dp"
-            android:background="@drawable/bg_button_neutral"
-            android:text="@string/clear"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
+            <EditText
+                android:id="@+id/et_prompt"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@android:color/transparent"
+                android:hint="@string/input_hint"
+                android:inputType="textMultiLine|textCapSentences"
+                android:maxLines="4"
+                android:minHeight="44dp"
+                android:paddingStart="12dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="8dp"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_tertiary"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/btn_voice_hold"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_voice_hold"
+                android:clickable="true"
+                android:contentDescription="@string/hold_to_talk"
+                android:focusable="true"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:minHeight="44dp"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="@string/hold_to_talk"
+                android:textColor="@color/voice_hold_text"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <Button
             android:id="@+id/btn_send"

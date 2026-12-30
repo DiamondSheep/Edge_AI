@@ -3,10 +3,12 @@ package com.modelforphone.qwen35
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Dialog
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -21,12 +23,16 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
 import android.text.Editable
+import android.text.InputFilter
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -58,6 +64,8 @@ import com.geniex.sdk.bean.SamplerConfig
 import com.geniex.sdk.bean.VlmChatMessage
 import com.geniex.sdk.bean.VlmContent
 import com.geniex.sdk.bean.VlmCreateInput
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,7 +79,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -82,24 +94,35 @@ class MainActivity : Activity() {
     private lateinit var tvStatus: TextView
     private lateinit var tvMeta: TextView
     private lateinit var spModel: Spinner
+    private lateinit var btnHeaderMenu: ImageButton
+    private lateinit var btnHeaderSaveNew: ImageButton
     private lateinit var btnInfo: View
     private lateinit var btnModelAction: View
     private lateinit var tvModelAction: TextView
     private lateinit var pbModelAction: ProgressBar
     private lateinit var etPrompt: EditText
-    private lateinit var btnClear: Button
+    private lateinit var btnInputMode: ImageButton
+    private lateinit var btnVoiceHold: TextView
     private lateinit var btnSend: Button
     private lateinit var btnAddImage: ImageButton
     private lateinit var imagePreviewBar: View
     private lateinit var ivPendingImage: ImageView
     private lateinit var btnRemoveImage: ImageButton
+    private lateinit var chatPanel: View
     private lateinit var scrollChat: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var emptyState: View
+    private lateinit var locationResolver: DeviceLocationResolver
     private var activeAssistantBody: TextView? = null
+    private var historyDialog: Dialog? = null
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val history = mutableListOf<ChatEntry>()
+    private val conversationRecords = mutableListOf<ConversationRecord>()
+    private var currentConversationId: String? = null
+    private var currentConversationCreatedAt: Long = 0L
+    private var currentConversationModelId: String = ""
+    private var currentConversationModelLabel: String = ""
 
     private var vlm: VlmWrapper? = null
     private var llm: LlmWrapper? = null
@@ -123,6 +146,22 @@ class MainActivity : Activity() {
     private var visionReady = false
     private var isPreparingImage = false
     private var pendingImageFile: File? = null
+    private var voiceInputMode = false
+    private var isVoiceHolding = false
+    private var voiceEngine: VoiceInputEngine? = null
+    private var voiceEngineReady = false
+    private var voiceEngineLoading = false
+    private var voiceModelAvailable = false
+    private var voiceEngineError: String? = null
+    private var isVoiceRecognizing = false
+    private var voicePrepareJob: Job? = null
+    private var voiceRecognizeJob: Job? = null
+    private var voiceReleaseJob: Job? = null
+    private var isImeVisible = false
+    private var isTrackingChatTap = false
+    private var chatTapDownX = 0f
+    private var chatTapDownY = 0f
+    private val chatPanelLocation = IntArray(2)
     private var cameraCaptureFile: File? = null
     private var activeModelFilePath: String? = null
     private var activeVisionProjectionPath: String? = null
@@ -136,6 +175,16 @@ class MainActivity : Activity() {
         val role: String,
         val content: String,
         val imagePath: String? = null,
+    )
+
+    private data class ConversationRecord(
+        val id: String,
+        val title: String,
+        val modelId: String,
+        val modelLabel: String,
+        val createdAt: Long,
+        val updatedAt: Long,
+        val messages: List<ChatEntry>,
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -155,6 +204,9 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         applySystemBarInsets()
         bindViews()
+        locationResolver = DeviceLocationResolver(this)
+        loadConversationHistory()
+        renderHistory()
         prepareLocalModelDirs()
         setupSpinners()
         setupListeners()
@@ -163,6 +215,59 @@ class MainActivity : Activity() {
         tvMeta.text = "准备 " + selectedModel.uiName + " · 约 " + selectedModel.approxSizeLabel
         refreshUi()
         initSdk()
+        requestLocationPermissionIfNeeded()
+        warmLocationContext()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        trackChatTapForKeyboardDismiss(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun trackChatTapForKeyboardDismiss(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isTrackingChatTap = canDismissKeyboardFromChat() &&
+                    isPointInChatPanel(event.rawX, event.rawY)
+                if (isTrackingChatTap) {
+                    chatTapDownX = event.rawX
+                    chatTapDownY = event.rawY
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!isTrackingChatTap) return
+                val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+                if (hypot(event.rawX - chatTapDownX, event.rawY - chatTapDownY) > touchSlop) {
+                    isTrackingChatTap = false
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val shouldDismiss = isTrackingChatTap && canDismissKeyboardFromChat() &&
+                    isPointInChatPanel(event.rawX, event.rawY)
+                isTrackingChatTap = false
+                if (shouldDismiss) {
+                    hideKeyboard()
+                    etPrompt.clearFocus()
+                }
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                isTrackingChatTap = false
+            }
+        }
+    }
+
+    private fun canDismissKeyboardFromChat(): Boolean =
+        !voiceInputMode && (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || isImeVisible)
+
+    private fun isPointInChatPanel(rawX: Float, rawY: Float): Boolean {
+        if (!::chatPanel.isInitialized || !chatPanel.isShown || chatPanel.width <= 0 || chatPanel.height <= 0) {
+            return false
+        }
+        chatPanel.getLocationOnScreen(chatPanelLocation)
+        val left = chatPanelLocation[0]
+        val top = chatPanelLocation[1]
+        return rawX >= left && rawX < left + chatPanel.width &&
+            rawY >= top && rawY < top + chatPanel.height
     }
 
     private fun applySystemBarInsets() {
@@ -175,6 +280,7 @@ class MainActivity : Activity() {
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
             val ime = insets.getInsets(WindowInsets.Type.ime())
             val imeVisible = insets.isVisible(WindowInsets.Type.ime()) && ime.bottom > 0
+            isImeVisible = imeVisible
             val bottomInset = if (imeVisible) max(ime.bottom, bars.bottom) else bars.bottom
             view.setPadding(bars.left, bars.top, bars.right, bottomInset)
             val topPanelsVisibility = if (imeVisible) View.GONE else View.VISIBLE
@@ -192,17 +298,21 @@ class MainActivity : Activity() {
         tvStatus = findViewById(R.id.tv_status)
         tvMeta = findViewById(R.id.tv_meta)
         spModel = findViewById(R.id.sp_model)
+        btnHeaderMenu = findViewById(R.id.btn_header_menu)
+        btnHeaderSaveNew = findViewById(R.id.btn_header_save_new)
         btnInfo = findViewById(R.id.btn_info)
         btnModelAction = findViewById(R.id.btn_model_action)
         tvModelAction = findViewById(R.id.tv_model_action)
         pbModelAction = findViewById(R.id.pb_model_action)
         etPrompt = findViewById(R.id.et_prompt)
-        btnClear = findViewById(R.id.btn_clear)
+        btnInputMode = findViewById(R.id.btn_input_mode)
+        btnVoiceHold = findViewById(R.id.btn_voice_hold)
         btnSend = findViewById(R.id.btn_send)
         btnAddImage = findViewById(R.id.btn_add_image)
         imagePreviewBar = findViewById(R.id.image_preview_bar)
         ivPendingImage = findViewById(R.id.iv_pending_image)
         btnRemoveImage = findViewById(R.id.btn_remove_image)
+        chatPanel = findViewById(R.id.chat_panel)
         scrollChat = findViewById(R.id.scroll_chat)
         chatContainer = findViewById(R.id.chat_container)
         emptyState = findViewById(R.id.empty_state)
@@ -242,11 +352,10 @@ class MainActivity : Activity() {
     }
 
     private fun releaseModelForSwitch() {
+        saveCurrentConversationRecord()
         clearPendingImage(deleteFile = true, updateUi = false)
-        deleteHistoryImages()
-        history.clear()
-        assistantBuffer = ""
-        renderHistory()
+        clearActiveConversation()
+        writeConversationHistory()
         destroyModelWrappersNow()
         clearActiveModelRuntime()
     }
@@ -264,14 +373,17 @@ class MainActivity : Activity() {
         }
 
     private fun setupListeners() {
+        btnHeaderMenu.setOnClickListener { showHistoryDialog() }
+        btnHeaderSaveNew.setOnClickListener { startNewConversation() }
         btnInfo.setOnClickListener { openInfoPage() }
         btnModelAction.setOnClickListener { handleModelAction() }
-        btnClear.setOnClickListener { clearConversation() }
         btnSend.setOnClickListener {
             if (isGenerating) stopGeneration() else sendPrompt()
         }
         btnAddImage.setOnClickListener { showAttachmentMenu() }
         btnRemoveImage.setOnClickListener { clearPendingImage(deleteFile = true, updateUi = true) }
+        btnInputMode.setOnClickListener { toggleInputMode() }
+        btnVoiceHold.setOnTouchListener { _, event -> handleVoiceHoldTouch(event) }
         etPrompt.addTextChangedListener(
             object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -282,6 +394,449 @@ class MainActivity : Activity() {
             },
         )
     }
+
+    private fun showHistoryDialog() {
+        if (isBusyState() || isFinishing || isDestroyed) return
+        historyDialog?.takeIf { it.isShowing }?.dismiss()
+        hideKeyboard()
+        etPrompt.clearFocus()
+        saveCurrentConversationRecord()
+
+        val dialog = Dialog(this, R.style.Theme_QwenMobile_LeftSheet)
+        val content = layoutInflater.inflate(R.layout.dialog_history, null)
+        dialog.setContentView(content)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.setOnDismissListener { historyDialog = null }
+        content.findViewById<ImageButton>(R.id.btn_history_close).setOnClickListener { dialog.dismiss() }
+        content.findViewById<Button>(R.id.btn_history_new_chat).setOnClickListener {
+            startNewConversation()
+            dialog.dismiss()
+        }
+        renderConversationDrawer(content, dialog)
+        historyDialog = dialog
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.START or Gravity.TOP)
+            val screenWidth = resources.displayMetrics.widthPixels
+            val maxPanelWidth = (screenWidth - dp(28)).coerceAtLeast(dp(240))
+            val panelWidth = (screenWidth * HISTORY_PANEL_WIDTH_RATIO).toInt()
+                .coerceAtLeast(dp(280))
+                .coerceAtMost(maxPanelWidth)
+            setLayout(panelWidth, WindowManager.LayoutParams.MATCH_PARENT)
+        }
+    }
+
+    private fun renderConversationDrawer(content: View, dialog: Dialog) {
+        val records = conversationRecords.sortedByDescending { it.updatedAt }
+        content.findViewById<TextView>(R.id.tv_history_summary).text =
+            getString(R.string.history_count, records.size)
+        val list = content.findViewById<LinearLayout>(R.id.history_list)
+        val empty = content.findViewById<View>(R.id.history_empty)
+        list.removeAllViews()
+        empty.visibility = if (records.isEmpty()) View.VISIBLE else View.GONE
+
+        for (record in records) {
+            val item = layoutInflater.inflate(R.layout.item_history_conversation, list, false)
+            val selected = record.id == currentConversationId
+            item.isSelected = selected
+            item.findViewById<TextView>(R.id.tv_history_item_title).text = record.title
+            item.findViewById<TextView>(R.id.tv_history_item_time).text =
+                formatConversationTime(record.updatedAt)
+            item.findViewById<TextView>(R.id.tv_history_item_model).text = if (selected) {
+                getString(R.string.history_current_model, record.modelLabel)
+            } else {
+                record.modelLabel
+            }
+            item.findViewById<Button>(R.id.btn_history_item_rename).setOnClickListener {
+                showRenameConversationDialog(record.id)
+            }
+            item.findViewById<Button>(R.id.btn_history_item_delete).setOnClickListener {
+                showDeleteConversationDialog(record.id)
+            }
+            item.setOnClickListener {
+                if (record.id == currentConversationId) {
+                    dialog.dismiss()
+                } else {
+                    openConversationFromHistory(record.id)
+                    dialog.dismiss()
+                }
+            }
+            list.addView(item)
+        }
+    }
+
+    private fun refreshHistoryDrawer() {
+        val dialog = historyDialog?.takeIf { it.isShowing } ?: return
+        val content = dialog.findViewById<View>(R.id.history_panel) ?: return
+        renderConversationDrawer(content, dialog)
+    }
+
+    private fun showRenameConversationDialog(recordId: String) {
+        val record = conversationRecords.firstOrNull { it.id == recordId } ?: return
+        hideKeyboard()
+        val renameDialog = Dialog(this, R.style.Theme_QwenMobile_CardDialog)
+        val content = layoutInflater.inflate(R.layout.dialog_rename_history, null)
+        val input = content.findViewById<EditText>(R.id.et_history_title)
+        input.filters = arrayOf(InputFilter.LengthFilter(HISTORY_CUSTOM_TITLE_MAX_LENGTH))
+        input.setText(record.title)
+        input.setSelection(input.text.length)
+
+        fun submitRename(): Boolean {
+            val title = normalizeConversationTitle(input.text?.toString().orEmpty())
+            if (title.isBlank()) {
+                input.error = getString(R.string.history_rename_empty)
+                return false
+            }
+            renameConversationRecord(recordId, title)
+            renameDialog.dismiss()
+            return true
+        }
+
+        content.findViewById<Button>(R.id.btn_history_rename_cancel).setOnClickListener {
+            renameDialog.dismiss()
+        }
+        content.findViewById<Button>(R.id.btn_history_rename_save).setOnClickListener {
+            submitRename()
+        }
+        input.setOnEditorActionListener { _, actionId, _ ->
+            actionId == EditorInfo.IME_ACTION_DONE && submitRename()
+        }
+
+        renameDialog.setContentView(content)
+        renameDialog.setCanceledOnTouchOutside(true)
+        val cardWidth = (resources.displayMetrics.widthPixels - dp(48))
+            .coerceAtLeast(dp(260))
+            .coerceAtMost(dp(380))
+        renameDialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.CENTER)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            setLayout(cardWidth, WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+        renameDialog.show()
+        input.requestFocus()
+        input.post {
+            if (renameDialog.isShowing) {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
+    private fun showDeleteConversationDialog(recordId: String) {
+        val record = conversationRecords.firstOrNull { it.id == recordId } ?: return
+        val confirmDialog = Dialog(this, R.style.Theme_QwenMobile_CardDialog)
+        val content = layoutInflater.inflate(R.layout.dialog_confirm_history_delete, null)
+        content.findViewById<TextView>(R.id.tv_history_delete_message).text =
+            getString(R.string.history_delete_message, record.title)
+        content.findViewById<Button>(R.id.btn_history_delete_cancel).setOnClickListener {
+            confirmDialog.dismiss()
+        }
+        content.findViewById<Button>(R.id.btn_history_delete_confirm).setOnClickListener {
+            deleteConversationRecord(recordId)
+            confirmDialog.dismiss()
+        }
+
+        confirmDialog.setContentView(content)
+        confirmDialog.setCanceledOnTouchOutside(true)
+        val cardWidth = (resources.displayMetrics.widthPixels - dp(48))
+            .coerceAtLeast(dp(260))
+            .coerceAtMost(dp(380))
+        confirmDialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.CENTER)
+            setLayout(cardWidth, WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+        confirmDialog.show()
+    }
+
+    private fun renameConversationRecord(recordId: String, rawTitle: String) {
+        val index = conversationRecords.indexOfFirst { it.id == recordId }
+        if (index < 0) return
+        val title = normalizeConversationTitle(rawTitle)
+        if (title.isBlank()) return
+        val current = conversationRecords[index]
+        if (current.title == title) return
+        conversationRecords[index] = current.copy(title = title)
+        writeConversationHistory()
+        refreshHistoryDrawer()
+    }
+
+    private fun deleteConversationRecord(recordId: String) {
+        val index = conversationRecords.indexOfFirst { it.id == recordId }
+        if (index < 0) return
+        val removed = conversationRecords.removeAt(index)
+        val candidateImages = removed.messages.mapNotNull { it.imagePath }.toMutableList()
+        if (currentConversationId == recordId) {
+            candidateImages.addAll(history.mapNotNull { it.imagePath })
+            clearPendingImage(deleteFile = true, updateUi = false)
+            history.clear()
+            currentConversationId = null
+            currentConversationCreatedAt = 0L
+            currentConversationModelId = ""
+            currentConversationModelLabel = ""
+            assistantBuffer = ""
+            renderHistory()
+            refreshUi()
+        }
+        writeConversationHistory()
+        cleanupUnreferencedHistoryImages(candidateImages)
+        refreshHistoryDrawer()
+    }
+
+    private fun normalizeConversationTitle(raw: String): String {
+        val oneLine = raw.replace(Regex("\\s+"), " ").trim()
+        return if (oneLine.length > HISTORY_CUSTOM_TITLE_MAX_LENGTH) {
+            oneLine.take(HISTORY_CUSTOM_TITLE_MAX_LENGTH).trimEnd()
+        } else {
+            oneLine
+        }
+    }
+
+    private fun cleanupUnreferencedHistoryImages(candidatePaths: Collection<String>) {
+        if (candidatePaths.isEmpty()) return
+        val referenced = conversationRecords.asSequence()
+            .flatMap { it.messages.asSequence() }
+            .mapNotNull { it.imagePath }
+            .toSet()
+        val pendingPath = pendingImageFile?.absolutePath
+        val imageDir = runCatching { File(cacheDir, VISION_IMAGE_DIR).canonicalFile }.getOrNull() ?: return
+        candidatePaths.asSequence()
+            .distinct()
+            .filter { it != pendingPath && it !in referenced }
+            .forEach { path ->
+                runCatching {
+                    val file = File(path).canonicalFile
+                    if (file.parentFile == imageDir) file.delete()
+                }
+            }
+    }
+
+    private fun openConversationFromHistory(recordId: String) {
+        if (isBusyState()) return
+        saveCurrentConversationRecord()
+        val record = conversationRecords.firstOrNull { it.id == recordId } ?: return
+        clearPendingImage(deleteFile = true, updateUi = false)
+        history.clear()
+        history.addAll(record.messages)
+        currentConversationId = record.id
+        currentConversationCreatedAt = record.createdAt
+        currentConversationModelId = record.modelId
+        currentConversationModelLabel = record.modelLabel
+        assistantBuffer = ""
+        writeConversationHistory()
+        renderHistory()
+        refreshUi()
+    }
+
+    private fun startNewConversation() {
+        if (isBusyState()) return
+        saveCurrentConversationRecord()
+        clearPendingImage(deleteFile = true, updateUi = false)
+        clearActiveConversation()
+        writeConversationHistory()
+        refreshUi()
+    }
+
+    private fun clearActiveConversation() {
+        history.clear()
+        currentConversationId = null
+        currentConversationCreatedAt = 0L
+        currentConversationModelId = ""
+        currentConversationModelLabel = ""
+        assistantBuffer = ""
+        renderHistory()
+    }
+
+    private fun prepareCurrentConversationForMessage() {
+        if (currentConversationId == null) {
+            currentConversationId = UUID.randomUUID().toString()
+            currentConversationCreatedAt = System.currentTimeMillis()
+        }
+        currentConversationModelId = selectedModel.id
+        currentConversationModelLabel = selectedModel.uiName
+    }
+
+    private fun saveCurrentConversationRecord() {
+        if (history.isEmpty()) {
+            val staleId = currentConversationId
+            if (staleId != null) {
+                conversationRecords.removeAll { it.id == staleId }
+                currentConversationId = null
+                currentConversationCreatedAt = 0L
+                currentConversationModelId = ""
+                currentConversationModelLabel = ""
+            }
+            writeConversationHistory()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val id = currentConversationId ?: UUID.randomUUID().toString().also {
+            currentConversationId = it
+            currentConversationCreatedAt = now
+        }
+        if (currentConversationCreatedAt <= 0L) currentConversationCreatedAt = now
+        if (currentConversationModelId.isBlank()) {
+            currentConversationModelId = selectedModel.id
+            currentConversationModelLabel = selectedModel.uiName
+        }
+        val existingIndex = conversationRecords.indexOfFirst { it.id == id }
+        val existingTitle = if (existingIndex >= 0) conversationRecords[existingIndex].title else null
+        val record = ConversationRecord(
+            id = id,
+            title = existingTitle?.takeIf { it.isNotBlank() } ?: conversationTitle(history),
+            modelId = currentConversationModelId,
+            modelLabel = currentConversationModelLabel.ifBlank { selectedModel.uiName },
+            createdAt = currentConversationCreatedAt,
+            updatedAt = now,
+            messages = history.toList(),
+        )
+        if (existingIndex >= 0) {
+            conversationRecords[existingIndex] = record
+        } else {
+            conversationRecords.add(record)
+        }
+        writeConversationHistory()
+    }
+
+    private fun loadConversationHistory() {
+        val file = File(filesDir, HISTORY_FILE_NAME)
+        if (!file.isFile) return
+        runCatching {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val conversations = root.optJSONArray("conversations") ?: JSONArray()
+            val loaded = mutableListOf<ConversationRecord>()
+            for (i in 0 until conversations.length()) {
+                val item = conversations.optJSONObject(i) ?: continue
+                val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+                val rawMessages = item.optJSONArray("messages") ?: JSONArray()
+                val messages = mutableListOf<ChatEntry>()
+                for (j in 0 until rawMessages.length()) {
+                    val raw = rawMessages.optJSONObject(j) ?: continue
+                    val role = raw.optString("role")
+                    if (role != "user" && role != "assistant") continue
+                    val content = raw.optString("content")
+                    val imagePath = if (raw.isNull("imagePath")) {
+                        null
+                    } else {
+                        raw.optString("imagePath").takeIf { it.isNotBlank() }
+                    }
+                    if (content.isBlank() && imagePath == null) continue
+                    messages.add(ChatEntry(role = role, content = content, imagePath = imagePath))
+                }
+                if (messages.isEmpty()) continue
+                val modelId = item.optString("modelId").takeIf { it.isNotBlank() }
+                    ?: ModelCatalog.defaultSpec.id
+                val modelLabel = item.optString("modelLabel").takeIf { it.isNotBlank() }
+                    ?: ModelCatalog.find(modelId)?.uiName
+                    ?: ModelCatalog.defaultSpec.uiName
+                val createdAt = item.optLong("createdAt", 0L).takeIf { it > 0L }
+                    ?: System.currentTimeMillis()
+                loaded.add(
+                    ConversationRecord(
+                        id = id,
+                        title = item.optString("title").takeIf { it.isNotBlank() }
+                            ?: conversationTitle(messages),
+                        modelId = modelId,
+                        modelLabel = modelLabel,
+                        createdAt = createdAt,
+                        updatedAt = item.optLong("updatedAt", createdAt),
+                        messages = messages,
+                    ),
+                )
+            }
+            conversationRecords.clear()
+            conversationRecords.addAll(loaded)
+            val activeId = root.optString("currentConversationId").takeIf { it.isNotBlank() }
+            val active = conversationRecords.firstOrNull { it.id == activeId }
+            if (active != null) {
+                history.clear()
+                history.addAll(active.messages)
+                currentConversationId = active.id
+                currentConversationCreatedAt = active.createdAt
+                currentConversationModelId = active.modelId
+                currentConversationModelLabel = active.modelLabel
+            } else {
+                history.clear()
+                currentConversationId = null
+                currentConversationCreatedAt = 0L
+                currentConversationModelId = ""
+                currentConversationModelLabel = ""
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Failed to load conversation history", error)
+        }
+    }
+
+    private fun writeConversationHistory() {
+        val root = JSONObject().apply {
+            put("version", HISTORY_FILE_VERSION)
+            put("currentConversationId", currentConversationId ?: "")
+            put(
+                "conversations",
+                JSONArray().also { array ->
+                    conversationRecords.sortedByDescending { it.updatedAt }.forEach { record ->
+                        array.put(
+                            JSONObject().apply {
+                                put("id", record.id)
+                                put("title", record.title)
+                                put("modelId", record.modelId)
+                                put("modelLabel", record.modelLabel)
+                                put("createdAt", record.createdAt)
+                                put("updatedAt", record.updatedAt)
+                                put(
+                                    "messages",
+                                    JSONArray().also { messages ->
+                                        record.messages.forEach { message ->
+                                            messages.put(
+                                                JSONObject().apply {
+                                                    put("role", message.role)
+                                                    put("content", message.content)
+                                                    put("imagePath", message.imagePath ?: JSONObject.NULL)
+                                                },
+                                            )
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                    }
+                },
+            )
+        }
+        val file = File(filesDir, HISTORY_FILE_NAME)
+        val temp = File(filesDir, "$HISTORY_FILE_NAME.tmp")
+        runCatching {
+            temp.writeText(root.toString(), Charsets.UTF_8)
+            if (!temp.renameTo(file)) {
+                temp.copyTo(file, overwrite = true)
+                temp.delete()
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Failed to save conversation history", error)
+        }
+    }
+
+    private fun conversationTitle(messages: List<ChatEntry>): String {
+        val raw = messages.firstOrNull { it.role == "user" && it.content.isNotBlank() }?.content
+            ?: messages.firstOrNull { it.content.isNotBlank() }?.content
+            ?: return if (messages.any { it.imagePath != null }) {
+                getString(R.string.history_image_message)
+            } else {
+                getString(R.string.history_untitled)
+            }
+        val oneLine = raw.replace(Regex("\\s+"), " ").trim()
+        return if (oneLine.length > HISTORY_TITLE_MAX_LENGTH) {
+            oneLine.take(HISTORY_TITLE_MAX_LENGTH) + "…"
+        } else {
+            oneLine.ifBlank { getString(R.string.history_untitled) }
+        }
+    }
+
+    private fun formatConversationTime(timestamp: Long): String =
+        SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(timestamp))
 
     private fun handleModelAction() {
         if (busyLoading || isDownloading || isDeletingModel || isReleasingModel || checkingModel) return
@@ -326,6 +881,47 @@ class MainActivity : Activity() {
         localModelDirs.clear()
         ModelCatalog.all.forEach { spec ->
             localModelDirs[spec.id] = File(root, spec.localFolderName).apply { mkdirs() }
+        }
+    }
+
+    private fun voiceModelDir(): File {
+        val root = getExternalFilesDir(null) ?: filesDir
+        return File(root, VOICE_MODEL_SUBDIR).apply { mkdirs() }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestRecordAudioPermission() {
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val fineGranted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val coarseGranted = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        return fineGranted || coarseGranted
+    }
+
+    private fun requestLocationPermissionIfNeeded() {
+        if (hasLocationPermission()) return
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_LOCATION_PERMISSION_REQUESTED, false)) return
+        prefs.edit().putBoolean(KEY_LOCATION_PERMISSION_REQUESTED, true).apply()
+        requestPermissions(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            ),
+            REQUEST_LOCATION_PERMISSION,
+        )
+    }
+
+    private fun warmLocationContext() {
+        if (!hasLocationPermission()) return
+        uiScope.launch {
+            runCatching { locationResolver.resolve() }
         }
     }
 
@@ -842,9 +1438,6 @@ class MainActivity : Activity() {
                     loadedModelId = spec.id
                     clearLoadInProgress()
                     clearPendingImage(deleteFile = true, updateUi = false)
-                    deleteHistoryImages()
-                    history.clear()
-                    renderHistory()
                     tvStatus.text = spec.uiName + " 文本模型已加载 · " + computeLabel +
                         if (!mmprojPath.isNullOrBlank()) {
                             "（选择图片时再加载识图投影）"
@@ -885,10 +1478,6 @@ class MainActivity : Activity() {
         if (!modelLoaded || busyLoading || isDownloading || isDeletingModel || isReleasingModel || isGenerating) return
         val previous = takeModelWrappers()
         clearPendingImage(deleteFile = true, updateUi = false)
-        deleteHistoryImages()
-        history.clear()
-        assistantBuffer = ""
-        renderHistory()
         clearActiveModelRuntime()
         clearLoadInProgress()
         isReleasingModel = true
@@ -1054,14 +1643,13 @@ class MainActivity : Activity() {
 
         val modelKeys = listOf(activeModelKey, spec.remoteModelName, spec.localModelKey).distinct()
         val localDir = localDirFor(spec)
+        saveCurrentConversationRecord()
         destroyModelWrappersNow()
         clearActiveModelRuntime()
         clearLoadInProgress()
         clearPendingImage(deleteFile = true, updateUi = false)
-        deleteHistoryImages()
-        history.clear()
-        assistantBuffer = ""
-        renderHistory()
+        clearActiveConversation()
+        writeConversationHistory()
 
         isDeletingModel = true
         tvStatus.text = "正在删除 " + spec.uiName + " 的本机模型缓存……"
@@ -1151,23 +1739,49 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun buildVlmRequestMessages(currentImagePath: String?): Array<VlmChatMessage> {
+    private fun buildVlmRequestMessages(
+        currentImagePath: String?,
+        locationContext: String?,
+    ): Array<VlmChatMessage> {
         val entries = if (currentImagePath != null) {
             listOfNotNull(history.lastOrNull())
         } else {
-            val lastImageIndex = history.indexOfLast { it.imagePath != null }
+            val lastImageIndex = history.indexOfLast { entry ->
+                entry.imagePath?.let { File(it).isFile } == true
+            }
             if (lastImageIndex >= 0) {
                 history.subList(lastImageIndex, history.size).toList()
             } else {
                 history.toList()
             }
         }
-        return entries.map { entry ->
+        val messages = ArrayList<VlmChatMessage>(entries.size + 1)
+        if (!locationContext.isNullOrBlank()) {
+            messages.add(
+                VlmChatMessage(
+                    role = "system",
+                    contents = arrayListOf(VlmContent("text", locationContext)),
+                ),
+            )
+        }
+        entries.forEach { entry ->
             val contents = ArrayList<VlmContent>(2)
-            entry.imagePath?.let { contents.add(VlmContent("image", it)) }
+            entry.imagePath?.takeIf { File(it).isFile }?.let { contents.add(VlmContent("image", it)) }
             if (entry.content.isNotBlank()) contents.add(VlmContent("text", entry.content))
-            VlmChatMessage(role = entry.role, contents = contents)
-        }.toTypedArray()
+            messages.add(VlmChatMessage(role = entry.role, contents = contents))
+        }
+        return messages.toTypedArray()
+    }
+
+    private fun buildTextRequestMessages(locationContext: String?): Array<ChatMessage> {
+        val messages = ArrayList<ChatMessage>(history.size + 1)
+        if (!locationContext.isNullOrBlank()) {
+            messages.add(ChatMessage(role = "system", content = locationContext))
+        }
+        history.forEach { entry ->
+            messages.add(ChatMessage(role = entry.role, content = entry.content))
+        }
+        return messages.toTypedArray()
     }
 
     private fun createSampler(template: LlmApplyChatTemplateOutput): SamplerConfig =
@@ -1182,37 +1796,47 @@ class MainActivity : Activity() {
         )
 
     private fun sendPrompt() {
-        if (!modelLoaded || isGenerating || busyLoading || isDownloading || checkingModel || isPreparingImage) return
+        sendPromptInternal(null)
+    }
+
+    private fun sendPromptInternal(promptOverride: String?): Boolean {
+        if (!modelLoaded || isGenerating || busyLoading || isDownloading || checkingModel || isPreparingImage) {
+            return false
+        }
         val activeVlm = vlm
         val activeLlm = llm
-        if (activeVlm == null && activeLlm == null) return
+        if (activeVlm == null && activeLlm == null) return false
 
         val pendingImage = pendingImageFile
         if (pendingImage != null && (activeVlm == null || !visionReady)) {
             tvStatus.text = "识图模型尚未加载成功；可移除图片后继续文字对话，或关闭后台应用后重新添加图片。"
             tvMeta.text = "文本模型保持可用 · 识图需要视觉投影"
             refreshUi()
-            return
+            return false
         }
         if (pendingImage != null && !pendingImage.isFile) {
             clearPendingImage(deleteFile = false, updateUi = true)
             tvStatus.text = "待发送图片已失效，请重新选择。"
             refreshUi()
-            return
+            return false
         }
 
         val modelSpec = selectedModel
-        val rawPrompt = etPrompt.text?.toString()?.trim().orEmpty()
-        if (rawPrompt.isEmpty() && pendingImage == null) return
+        val rawPrompt = (promptOverride ?: etPrompt.text?.toString().orEmpty()).trim()
+        if (rawPrompt.isEmpty() && pendingImage == null) return false
         val prompt = rawPrompt.ifEmpty { getString(R.string.image_default_prompt) }
         val imagePath = pendingImage?.absolutePath
 
-        etPrompt.setText("")
+        if (promptOverride == null) {
+            etPrompt.setText("")
+        }
         if (pendingImage != null) {
             clearPendingImage(deleteFile = false, updateUi = false)
         }
         hideKeyboard()
+        prepareCurrentConversationForMessage()
         history.add(ChatEntry(role = "user", content = prompt, imagePath = imagePath))
+        saveCurrentConversationRecord()
         assistantBuffer = ""
         isGenerating = true
         renderHistory()
@@ -1223,11 +1847,26 @@ class MainActivity : Activity() {
 
         generateJob = uiScope.launch {
             try {
+                val locationContext = try {
+                    locationResolver.resolve()?.toSystemPrompt()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
                 val flow = if (activeVlm != null) {
-                    val vlmMessages = buildVlmRequestMessages(imagePath)
+                    var vlmMessages = buildVlmRequestMessages(imagePath, locationContext)
                     activeVlm.reset()
-                    val template = activeVlm.applyChatTemplate(vlmMessages, null, false).getOrElse { throw it }
-                    val hasImage = history.any { it.imagePath != null }
+                    val template = try {
+                        activeVlm.applyChatTemplate(vlmMessages, null, false).getOrThrow()
+                    } catch (firstError: Throwable) {
+                        if (locationContext == null) throw firstError
+                        vlmMessages = buildVlmRequestMessages(imagePath, null)
+                        activeVlm.applyChatTemplate(vlmMessages, null, false).getOrThrow()
+                    }
+                    val hasImage = history.any { entry ->
+                        entry.imagePath?.let { File(it).isFile } == true
+                    }
                     val baseConfig = GenerationConfig(
                         maxTokens = if (hasImage) modelSpec.maxNewTokens.coerceAtMost(MAX_IMAGE_NEW_TOKENS) else modelSpec.maxNewTokens,
                         samplerConfig = createSampler(template),
@@ -1238,8 +1877,17 @@ class MainActivity : Activity() {
                     )
                 } else {
                     val textWrapper = activeLlm ?: throw IllegalStateException("文本模型未加载")
-                    val chatMessages = history.map { ChatMessage(role = it.role, content = it.content) }.toTypedArray()
-                    val template = textWrapper.applyChatTemplate(chatMessages, null, false).getOrElse { throw it }
+                    val baseMessages = history.map { ChatMessage(role = it.role, content = it.content) }.toTypedArray()
+                    val chatMessages = buildTextRequestMessages(locationContext)
+                    val template = if (chatMessages.size > baseMessages.size) {
+                        try {
+                            textWrapper.applyChatTemplate(chatMessages, null, false).getOrThrow()
+                        } catch (_: Throwable) {
+                            textWrapper.applyChatTemplate(baseMessages, null, false).getOrThrow()
+                        }
+                    } else {
+                        textWrapper.applyChatTemplate(baseMessages, null, false).getOrThrow()
+                    }
                     val generationConfig = GenerationConfig(
                         maxTokens = modelSpec.maxNewTokens,
                         samplerConfig = createSampler(template),
@@ -1286,6 +1934,7 @@ class MainActivity : Activity() {
                 failGeneration(t)
             }
         }
+        return true
     }
 
     private fun commitAssistant() {
@@ -1299,6 +1948,7 @@ class MainActivity : Activity() {
         }
         assistantBuffer = ""
         renderHistory()
+        saveCurrentConversationRecord()
     }
 
     private fun failGeneration(error: Throwable) {
@@ -1312,6 +1962,7 @@ class MainActivity : Activity() {
         assistantBuffer = ""
         isGenerating = false
         renderHistory()
+        saveCurrentConversationRecord()
         tvStatus.text = "生成失败：${shortError(error.message ?: error.javaClass.simpleName)}"
         tvMeta.text = "请重新加载模型后重试"
         refreshUi()
@@ -1341,23 +1992,304 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun clearConversation() {
-        if (isGenerating) return
-        deleteHistoryImages()
-        history.clear()
-        assistantBuffer = ""
-        activeAssistantBody = null
-        renderHistory()
-        tvMeta.text = if (modelLoaded) "对话已清空 · " + selectedModel.uiName + " · " + inferenceComputeLabel() else "等待加载模型"
-        val activeVlm = vlm
-        val activeLlm = llm
-        uiScope.launch {
-            if (activeVlm != null) {
-                runCatching { activeVlm.reset() }
-            } else if (activeLlm != null) {
-                runCatching { activeLlm.reset() }
+    private fun toggleInputMode() {
+        if (!canToggleInputMode()) return
+        if (!voiceInputMode && !modelLoaded) {
+            tvStatus.text = getString(R.string.voice_model_not_loaded_status)
+            tvMeta.text = getString(R.string.voice_model_not_loaded_meta)
+            refreshUi()
+            return
+        }
+        setVoiceInputMode(!voiceInputMode)
+    }
+
+    private fun canToggleInputMode(): Boolean {
+        if (busyLoading || isDownloading || isDeletingModel || isReleasingModel ||
+            checkingModel || isPreparingImage || voiceEngineLoading || isVoiceRecognizing
+        ) {
+            return false
+        }
+        return voiceInputMode || (!isGenerating && modelLoaded)
+    }
+
+    private fun setVoiceInputMode(enabled: Boolean) {
+        if (voiceInputMode == enabled) return
+        voiceInputMode = enabled
+        isVoiceHolding = false
+        btnVoiceHold.isPressed = false
+        if (enabled) {
+            hideKeyboard()
+            etPrompt.clearFocus()
+            prepareVoiceInputIfNeeded()
+        } else {
+            releaseVoiceEngine()
+            if (!isGenerating) showKeyboard()
+        }
+        refreshUi()
+    }
+
+    private fun prepareVoiceInputIfNeeded() {
+        if (!voiceInputMode) return
+        val modelDir = voiceModelDir()
+        voiceModelAvailable = VoiceInputEngine.hasRequiredFiles(modelDir)
+        if (!voiceModelAvailable) {
+            voiceEngineError = null
+            tvStatus.text = getString(R.string.voice_model_missing_status)
+            tvMeta.text = getString(R.string.voice_model_missing_meta)
+            refreshUi()
+            return
+        }
+        if (!hasRecordAudioPermission()) {
+            tvStatus.text = getString(R.string.voice_permission_status)
+            tvMeta.text = getString(R.string.voice_permission_meta)
+            refreshUi()
+            requestRecordAudioPermission()
+            return
+        }
+        if (voiceEngineReady && voiceEngine != null) {
+            voiceEngineError = null
+            tvStatus.text = getString(R.string.voice_model_ready_status)
+            tvMeta.text = getString(R.string.voice_model_ready_meta)
+            refreshUi()
+            return
+        }
+        loadVoiceEngine(modelDir)
+    }
+
+    private fun loadVoiceEngine(modelDir: File) {
+        if (voiceEngineLoading || activityDestroyed) return
+        val modelFile = File(modelDir, VoiceInputEngine.MODEL_FILE_NAME)
+        val requiredMemory = modelFile.length() + VOICE_COMPUTE_OVERHEAD_BYTES
+        memoryRequirementError(requiredMemory)?.let { error ->
+            voiceEngineError = error
+            voiceEngineReady = false
+            tvStatus.text = getString(R.string.voice_model_memory_failed_status, error)
+            tvMeta.text = getString(R.string.voice_model_retry_hint)
+            refreshUi()
+            return
+        }
+
+        voiceEngineLoading = true
+        voiceEngineError = null
+        tvStatus.text = getString(R.string.voice_model_loading_status)
+        tvMeta.text = getString(R.string.voice_model_loading_meta)
+        refreshUi()
+
+        voicePrepareJob?.cancel()
+        voicePrepareJob = uiScope.launch {
+            val engine = VoiceInputEngine(modelDir)
+            try {
+                voiceReleaseJob?.join()
+                withContext(Dispatchers.IO) { engine.load() }
+                if (!voiceInputMode || activityDestroyed) {
+                    withContext(NonCancellable + Dispatchers.IO) { engine.close() }
+                    return@launch
+                }
+                voiceEngine = engine
+                voiceEngineReady = true
+                voiceEngineError = null
+                tvStatus.text = getString(R.string.voice_model_ready_status)
+                tvMeta.text = getString(R.string.voice_model_ready_meta)
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) { runCatching { engine.close() } }
+                throw ce
+            } catch (t: Throwable) {
+                withContext(NonCancellable + Dispatchers.IO) { runCatching { engine.close() } }
+                if (!activityDestroyed) {
+                    val detail = shortError(t.message ?: t.javaClass.simpleName)
+                    voiceEngine = null
+                    voiceEngineReady = false
+                    voiceEngineError = detail
+                    tvStatus.text = getString(R.string.voice_model_load_failed_status, detail)
+                    tvMeta.text = getString(R.string.voice_model_retry_hint)
+                }
+            } finally {
+                voiceEngineLoading = false
+                if (!activityDestroyed) refreshUi()
             }
         }
+    }
+
+    private fun releaseVoiceEngine() {
+        isVoiceRecognizing = false
+        voiceRecognizeJob?.cancel()
+        voiceRecognizeJob = null
+        voicePrepareJob?.cancel()
+        voicePrepareJob = null
+        voiceEngineError = null
+        val engine = voiceEngine
+        voiceEngine = null
+        voiceEngineReady = false
+        if (engine != null) {
+            voiceReleaseJob = uiScope.launch {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { engine.cancelRecording() }
+                    runCatching { engine.close() }
+                }
+            }
+        }
+    }
+
+    private fun handleVoiceHoldTouch(event: MotionEvent): Boolean {
+        if (!voiceInputMode) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (!btnVoiceHold.isEnabled || isVoiceHolding) return true
+                if (!modelLoaded) {
+                    tvStatus.text = getString(R.string.voice_model_not_loaded_status)
+                    tvMeta.text = getString(R.string.voice_model_not_loaded_meta)
+                    refreshUi()
+                    return true
+                }
+                if (!hasRecordAudioPermission()) {
+                    tvStatus.text = getString(R.string.voice_permission_status)
+                    tvMeta.text = getString(R.string.voice_permission_meta)
+                    requestRecordAudioPermission()
+                    return true
+                }
+                val modelDir = voiceModelDir()
+                if (!VoiceInputEngine.hasRequiredFiles(modelDir)) {
+                    voiceModelAvailable = false
+                    tvStatus.text = getString(R.string.voice_model_missing_status)
+                    tvMeta.text = getString(R.string.voice_model_missing_meta)
+                    refreshUi()
+                    return true
+                }
+                voiceModelAvailable = true
+                val engine = voiceEngine
+                if (!voiceEngineReady || engine == null) {
+                    voiceEngineError = null
+                    prepareVoiceInputIfNeeded()
+                    return true
+                }
+                val started = runCatching { engine.startRecording() }.getOrElse { error ->
+                    val detail = shortError(error.message ?: error.javaClass.simpleName)
+                    voiceEngineError = detail
+                    tvStatus.text = getString(R.string.voice_record_start_failed_status, detail)
+                    tvMeta.text = getString(R.string.voice_model_ready_meta)
+                    refreshUi()
+                    false
+                }
+                if (!started) return true
+                isVoiceHolding = true
+                tvStatus.text = getString(R.string.voice_listening_status)
+                tvMeta.text = getString(R.string.voice_listening_meta)
+                updateVoiceHoldUi(isBusyState())
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (isVoiceHolding) {
+                    isVoiceHolding = false
+                    stopVoiceRecordingAndRecognize()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (isVoiceHolding) {
+                    isVoiceHolding = false
+                    runCatching { voiceEngine?.cancelRecording() }
+                    tvStatus.text = getString(R.string.voice_cancelled_status)
+                    tvMeta.text = getString(R.string.voice_model_ready_meta)
+                    refreshUi()
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun stopVoiceRecordingAndRecognize() {
+        val engine = voiceEngine
+        if (engine == null) {
+            isVoiceHolding = false
+            refreshUi()
+            return
+        }
+        isVoiceRecognizing = true
+        tvStatus.text = getString(R.string.voice_recognizing_status)
+        tvMeta.text = getString(R.string.voice_recognizing_meta)
+        refreshUi()
+
+        voiceRecognizeJob?.cancel()
+        voiceRecognizeJob = uiScope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) { engine.stopRecordingAndRecognize() }
+                if (activityDestroyed) return@launch
+                if (text.isBlank()) {
+                    tvStatus.text = getString(R.string.voice_no_speech_status)
+                    tvMeta.text = getString(R.string.voice_no_speech_meta)
+                } else {
+                    val canSend = modelLoaded && !isGenerating &&
+                        (vlm != null || llm != null)
+                    if (!canSend) {
+                        tvStatus.text = getString(R.string.voice_send_unavailable_status)
+                        tvMeta.text = getString(R.string.voice_send_unavailable_meta)
+                    } else if (!sendPromptInternal(text)) {
+                        tvStatus.text = getString(R.string.voice_send_unavailable_status)
+                        tvMeta.text = getString(R.string.voice_send_unavailable_meta)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!activityDestroyed) {
+                    val detail = shortError(t.message ?: t.javaClass.simpleName)
+                    voiceEngineError = detail
+                    tvStatus.text = getString(R.string.voice_recognize_failed_status, detail)
+                    tvMeta.text = getString(R.string.voice_recognize_retry_hint)
+                }
+            } finally {
+                isVoiceRecognizing = false
+                if (!activityDestroyed) refreshUi()
+            }
+        }
+    }
+
+    private fun isBusyState(): Boolean =
+        busyLoading || isDownloading || isDeletingModel || isReleasingModel || isGenerating ||
+            checkingModel || isPreparingImage || voiceEngineLoading || isVoiceRecognizing
+
+    private fun updateInputModeUi(busy: Boolean) {
+        val voiceMode = voiceInputMode
+        etPrompt.visibility = if (voiceMode) View.GONE else View.VISIBLE
+        btnVoiceHold.visibility = if (voiceMode) View.VISIBLE else View.GONE
+        btnSend.visibility = if (voiceMode) View.GONE else View.VISIBLE
+        btnAddImage.visibility = View.VISIBLE
+        imagePreviewBar.visibility = if (pendingImageFile != null) View.VISIBLE else View.GONE
+        btnInputMode.setImageResource(if (voiceMode) R.drawable.ic_keyboard else R.drawable.ic_mic)
+        btnInputMode.contentDescription = getString(
+            if (voiceMode) R.string.switch_to_keyboard else R.string.switch_to_voice_input,
+        )
+        btnInputMode.isEnabled = canToggleInputMode()
+        btnInputMode.alpha = if (btnInputMode.isEnabled) 1f else 0.55f
+        val voiceReady = voiceEngineReady && voiceEngine != null
+        val voiceCanRetry = !hasRecordAudioPermission() || !voiceModelAvailable || voiceEngineError != null
+        btnVoiceHold.isEnabled = voiceMode && modelLoaded && !busy && (voiceReady || voiceCanRetry)
+        if (busy && isVoiceHolding) {
+            isVoiceHolding = false
+            runCatching { voiceEngine?.cancelRecording() }
+        }
+        updateVoiceHoldUi(busy)
+    }
+
+    private fun updateVoiceHoldUi(busy: Boolean) {
+        val ready = voiceEngineReady && voiceEngine != null
+        btnVoiceHold.isPressed = voiceInputMode && isVoiceHolding && !busy
+        val label = when {
+            voiceEngineLoading -> getString(R.string.voice_model_loading)
+            isVoiceRecognizing -> getString(R.string.voice_recognizing)
+            isVoiceHolding && !busy -> getString(R.string.hold_to_talk_release)
+            busy -> getString(R.string.hold_to_talk_unavailable)
+            !voiceInputMode -> getString(R.string.hold_to_talk)
+            !modelLoaded -> getString(R.string.voice_wait_model_loaded)
+            !hasRecordAudioPermission() -> getString(R.string.voice_tap_to_authorize)
+            !voiceModelAvailable -> getString(R.string.voice_model_missing)
+            !ready && voiceEngineError != null -> getString(R.string.voice_tap_to_retry)
+            ready -> getString(R.string.hold_to_talk)
+            else -> getString(R.string.voice_model_loading)
+        }
+        btnVoiceHold.text = label
+        btnVoiceHold.contentDescription = label
     }
 
     private fun renderHistory() {
@@ -1365,7 +2297,8 @@ class MainActivity : Activity() {
         activeAssistantBody = null
         emptyState.visibility = if (history.isEmpty()) View.VISIBLE else View.GONE
         for (message in history) {
-            addChatBubble(message.content, message.role == "user", message.imagePath)
+            val imagePath = message.imagePath?.takeIf { File(it).isFile }
+            addChatBubble(message.content, message.role == "user", imagePath)
         }
         scrollToBottom()
     }
@@ -1485,15 +2418,18 @@ class MainActivity : Activity() {
     }
 
     private fun refreshUi() {
-        val busy = busyLoading || isDownloading || isDeletingModel || isReleasingModel || isGenerating || checkingModel || isPreparingImage
+        val busy = isBusyState()
+        btnHeaderMenu.isEnabled = !busy
+        btnHeaderMenu.alpha = if (busy) 0.55f else 1f
+        btnHeaderSaveNew.isEnabled = !busy
+        btnHeaderSaveNew.alpha = if (busy) 0.55f else 1f
         btnInfo.isEnabled = !isDeletingModel && !isReleasingModel
         btnModelAction.isEnabled = sdkReady && !busy
-        btnClear.isEnabled = history.isNotEmpty() && !isGenerating
         btnSend.isEnabled = isGenerating || (modelLoaded && !busy && (etPrompt.text?.isNotBlank() == true || pendingImageFile != null))
         btnAddImage.isEnabled = modelLoaded && !busy
         btnRemoveImage.isEnabled = pendingImageFile != null && !busy
-        imagePreviewBar.visibility = if (pendingImageFile != null) View.VISIBLE else View.GONE
-        spModel.isEnabled = !busy
+        updateInputModeUi(busy)
+        spModel.isEnabled = !busy && !voiceInputMode
         etPrompt.isEnabled = !busy
         etPrompt.setHint(
             when {
@@ -1680,6 +2616,27 @@ class MainActivity : Activity() {
             }
             tvMeta.text = "请确认系统图库可用后重试"
             refreshUi()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_LOCATION_PERMISSION) {
+            warmLocationContext()
+            return
+        }
+        if (requestCode != REQUEST_RECORD_AUDIO) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            tvStatus.text = getString(R.string.voice_permission_denied_status)
+            tvMeta.text = getString(R.string.voice_permission_retry_meta)
+            refreshUi()
+        } else if (voiceInputMode) {
+            prepareVoiceInputIfNeeded()
         }
     }
 
@@ -1938,10 +2895,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun deleteHistoryImages() {
-        history.mapNotNull { it.imagePath }.distinct().forEach { File(it).delete() }
-    }
-
     private fun bindImageThumbnail(imageView: ImageView, file: File, maxPx: Int) {
         uiScope.launch {
             val bitmap = withContext(Dispatchers.IO) { decodeScaledBitmap(file, maxPx) }
@@ -1973,6 +2926,16 @@ class MainActivity : Activity() {
         imm.hideSoftInputFromWindow(etPrompt.windowToken, 0)
     }
 
+    private fun showKeyboard() {
+        if (!etPrompt.isEnabled) return
+        etPrompt.requestFocus()
+        etPrompt.post {
+            if (activityDestroyed || voiceInputMode || !etPrompt.isEnabled) return@post
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(etPrompt, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
     private fun shortError(message: String): String {
         val oneLine = message.replace('\n', ' ').trim()
         return if (oneLine.length > 220) oneLine.take(220) + "…" else oneLine
@@ -1981,9 +2944,18 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
+        if (::chatContainer.isInitialized) {
+            saveCurrentConversationRecord()
+        }
         activityDestroyed = true
         generateJob?.cancel()
         downloadJob?.cancel()
+        voiceRecognizeJob?.cancel()
+        voicePrepareJob?.cancel()
+        runCatching { voiceEngine?.cancelRecording() }
+        runCatching { voiceEngine?.close() }
+        voiceEngine = null
+        voiceEngineReady = false
         destroyModelWrappersNow()
         clearActiveModelRuntime()
         clearLoadInProgress()
@@ -2001,14 +2973,24 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "qwen_model_prefs"
         private const val KEY_SELECTED_MODEL = "selected_model_id"
         private const val KEY_LOAD_IN_PROGRESS_MODEL = "load_in_progress_model_id"
+        private const val KEY_LOCATION_PERMISSION_REQUESTED = "location_permission_requested"
         private const val MAX_IMAGE_NEW_TOKENS = 1024
         private const val MAX_VISION_IMAGE_DIM = 1280
         private const val MAX_DECODE_DIM = 2048
         private const val MAX_IMAGE_INPUT_BYTES = 64L * 1024L * 1024L
         private const val VISION_IMAGE_DIR = "vision_images"
+        private const val HISTORY_FILE_NAME = "chat_history.json"
+        private const val HISTORY_FILE_VERSION = 1
+        private const val HISTORY_PANEL_WIDTH_RATIO = 0.86f
+        private const val HISTORY_TITLE_MAX_LENGTH = 24
+        private const val HISTORY_CUSTOM_TITLE_MAX_LENGTH = 40
         private const val REQUEST_TAKE_PHOTO = 4101
         private const val REQUEST_PICK_IMAGE = 4102
         private const val REQUEST_MODEL_INFO = 4103
+        private const val REQUEST_RECORD_AUDIO = 4104
+        private const val REQUEST_LOCATION_PERMISSION = 4105
+        private const val VOICE_MODEL_SUBDIR = "models/voice-input"
+        private const val VOICE_COMPUTE_OVERHEAD_BYTES = 320L * MIB_BYTES
 
         const val EXTRA_MODEL_STATE = "model_state"
         const val EXTRA_MODEL_ID = "model_id"

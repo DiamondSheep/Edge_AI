@@ -9,3 +9,5 @@
 -keep class com.modelforphone.qwen35.CaptureFileProvider { *; }
 # GenieX native JNI calls FindClass("kotlin/Pair") when extracting VLM media paths.
 -keep class kotlin.Pair { *; }
+# sherpa-onnx JNI binds to these Kotlin classes and native methods by name.
+-keep class com.k2fsa.sherpa.onnx.** { *; }
